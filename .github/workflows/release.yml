@@ -1,0 +1,64 @@
+# Signs a prepared update and puts it out. It waits for the owner's approval ("release" environment) before it can
+# read the key. The prepared files are the assets of a DRAFT release called incoming-<version>, which nobody else sees.
+name: Put out an update
+run-name: Put out ${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: "Version, like 0.9.3", required: true }
+permissions: { contents: write, actions: read }
+concurrency: release
+env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}", V: "${{ inputs.version }}" }
+jobs:
+  look:
+    name: What is in it
+    runs-on: ubuntu-latest
+    outputs: { sum: "${{ steps.l.outputs.sum }}" }
+    steps:
+      - id: l
+        run: |
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # Stop here unless the owner's approval really is switched on, or nothing would hold the next job back.
+          gh api "repos/$GH_REPO/environments/release" --jq '.protection_rules[].type' | grep -qx required_reviewers ||
+            { echo "::error::The release environment has no required reviewer"; exit 1; }
+          gh release download "incoming-$V" -p manifest.json
+          python3 - <<'P' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, html
+          m = json.load(open("manifest.json")); assert m["v"] == os.environ["V"] and m["app"] == "robbery.exe"
+          print(f"## ROBBERY.EXE {m['v']}\n\nWhat players will read:\n")
+          for n in m["notes"]: print("-", html.escape(n))
+          print("\nFiles:\n")
+          for f in m["files"]: print(f"- {html.escape(f['path'])}, {f['size'] / 1e6:.1f} MB")
+          P
+          echo "sum=$(sha256sum manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+  out:
+    name: Sign it and put it out
+    needs: look
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - env: { SUM: "${{ needs.look.outputs.sum }}" }
+        run: |
+          mkdir in && gh release download "incoming-$V" -D in
+          echo "$SUM  in/manifest.json" | sha256sum -c      # the very one that was looked at
+          python3 - <<'P'
+          import json, hashlib, zlib, os
+          m = json.load(open("in/manifest.json")); name = f"pack-{m['v']}.bin"; b = open("in/" + name, "rb").read()
+          for f in m["files"]:
+              for sha, n, p, at, size in f["chunks"]:
+                  if m["packs"][p] == name: assert hashlib.sha256(zlib.decompress(b[at:at + size])).hexdigest() == sha
+          P
+      - env: { KEY: "${{ secrets.RELEASE_KEY }}" }
+        run: |
+          python3 - <<'P'
+          import base64, json, os, subprocess
+          r, w = os.pipe(); os.write(w, os.environ["KEY"].encode()); os.close(w)      # the key never touches the disk
+          sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", f"/dev/fd/{r}", "in/manifest.json"], pass_fds=[r], check=True, capture_output=True).stdout
+          json.dump({"m": open("in/manifest.json").read(), "s": base64.b64encode(sig).decode()}, open("latest.json", "w"))
+          P
+      - run: |
+          gh release view updates > /dev/null 2>&1 || gh release create updates --target "$GITHUB_SHA" --title "ROBBERY.EXE updates" --notes "The launcher reads these files by itself."
+          cp in/manifest.json "kept-$V.json"
+          gh release upload updates "in/pack-$V.bin" "kept-$V.json"
+          gh release upload updates latest.json --clobber      # last, so nobody sees half an update
+          gh release delete "incoming-$V" --yes
