@@ -1,5 +1,5 @@
-# Signs a prepared update and puts it out. It waits for the owner's approval ("release" environment) before it can
-# read the key. The prepared files are the assets of a DRAFT release called incoming-<version>, which nobody else sees.
+# Signs a prepared update and puts it out. The owner starts it and approves it: without the approval ("release"
+# environment) it can't read the key. The prepared files are on the branch incoming-<version>.
 name: Put out an update
 run-name: Put out ${{ inputs.version }}
 on:
@@ -8,12 +8,15 @@ on:
       version: { description: "Version, like 0.9.3", required: true }
 permissions: { contents: write, actions: read }
 concurrency: release
-env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}", V: "${{ inputs.version }}" }
+env:
+  GH_TOKEN: "${{ github.token }}"
+  GH_REPO: "${{ github.repository }}"
+  V: "${{ inputs.version }}"
 jobs:
   look:
     name: What is in it
     runs-on: ubuntu-latest
-    outputs: { sum: "${{ steps.l.outputs.sum }}" }
+    outputs: { sha: "${{ steps.l.outputs.sha }}" }
     steps:
       - id: l
         run: |
@@ -21,7 +24,8 @@ jobs:
           # Stop here unless the owner's approval really is switched on, or nothing would hold the next job back.
           gh api "repos/$GH_REPO/environments/release" --jq '.protection_rules[].type' | grep -qx required_reviewers ||
             { echo "::error::The release environment has no required reviewer"; exit 1; }
-          gh release download "incoming-$V" -p manifest.json
+          git clone -q --depth 1 -b "incoming-$V" "https://github.com/$GH_REPO" in
+          cd in
           python3 - <<'P' >> "$GITHUB_STEP_SUMMARY"
           import json, os, html
           m = json.load(open("manifest.json")); assert m["v"] == os.environ["V"] and m["app"] == "robbery.exe"
@@ -30,17 +34,18 @@ jobs:
           print("\nFiles:\n")
           for f in m["files"]: print(f"- {html.escape(f['path'])}, {f['size'] / 1e6:.1f} MB")
           P
-          echo "sum=$(sha256sum manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   out:
     name: Sign it and put it out
     needs: look
     runs-on: ubuntu-latest
     environment: release
     steps:
-      - env: { SUM: "${{ needs.look.outputs.sum }}" }
+      - env: { SHA: "${{ needs.look.outputs.sha }}" }
         run: |
-          mkdir in && gh release download "incoming-$V" -D in
-          echo "$SUM  in/manifest.json" | sha256sum -c      # the very one that was looked at
+          git clone -q --depth 1 -b "incoming-$V" "https://github.com/$GH_REPO" in
+          [ "$(git -C in rev-parse HEAD)" = "$SHA" ]      # the very files that were looked at
+          cat "in/pack-$V.bin".* > "in/pack-$V.bin"
           python3 - <<'P'
           import json, hashlib, zlib, os
           m = json.load(open("in/manifest.json")); name = f"pack-{m['v']}.bin"; b = open("in/" + name, "rb").read()
@@ -57,8 +62,11 @@ jobs:
           json.dump({"m": open("in/manifest.json").read(), "s": base64.b64encode(sig).decode()}, open("latest.json", "w"))
           P
       - run: |
-          gh release view updates > /dev/null 2>&1 || gh release create updates --target "$GITHUB_SHA" --title "ROBBERY.EXE updates" --notes "The launcher reads these files by itself."
+          gh release view updates > /dev/null 2>&1 || gh release create updates --title "ROBBERY.EXE updates" --notes "The launcher reads these files by itself."
           cp in/manifest.json "kept-$V.json"
-          gh release upload updates "in/pack-$V.bin" "kept-$V.json"
+          gh release upload updates "in/pack-$V.bin" "kept-$V.json" --clobber
+          # The launcher asks for parts of the pack. If that doesn't work here, stop before any player hears of it.
+          curl -fsSL --retry 5 --retry-all-errors -r 100-1099 -o part -w '%{http_code}\n' "https://github.com/$GH_REPO/releases/download/updates/pack-$V.bin" | grep -qx 206
+          cmp part <(tail -c +101 "in/pack-$V.bin" | head -c 1000)
           gh release upload updates latest.json --clobber      # last, so nobody sees half an update
-          gh release delete "incoming-$V" --yes
+          git -C in push -q "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO" --delete "refs/heads/incoming-$V"
